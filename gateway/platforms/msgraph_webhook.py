@@ -36,7 +36,7 @@ DEFAULT_PORT = 8646
 DEFAULT_WEBHOOK_PATH = "/msgraph/webhook"
 DEFAULT_MAX_SEEN_RECEIPTS = 5000
 DEFAULT_MAX_BODY_BYTES = 1_048_576
-NotificationScheduler = Callable[[Dict[str, Any], MessageEvent], Awaitable[None] | None]
+NotificationScheduler = Callable[[Dict[str, Any], MessageEvent], Awaitable[bool | None] | None]
 _TEMPLATE_KEY_RE = re.compile(r"\{([a-zA-Z0-9_.]+)\}")
 
 
@@ -116,12 +116,25 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
         self._allowed_source_networks = _parse_allowed_source_cidrs(extra.get("allowed_source_cidrs"))
         self._runner = None
         self._notification_scheduler: Optional[NotificationScheduler] = None
+        # Additional consumers registered by plugins; a consumer may claim an
+        # event so the generic raw-webhook path does not dispatch it again.
+        self._additional_schedulers: list[NotificationScheduler] = []
+        # Optional injected send callable for Graph-backed outbound replies (see set_send_fn).
+        self._send_fn: Optional[Callable[..., Awaitable[SendResult]]] = None
         self._seen_receipts: set[str] = set()
         self._seen_receipt_order: deque[str] = deque()
         self._accepted_count = self._duplicate_count = 0
 
     def set_notification_scheduler(self, scheduler: Optional[NotificationScheduler]) -> None:
         self._notification_scheduler = scheduler
+
+    def add_notification_scheduler(self, scheduler: NotificationScheduler) -> None:
+        """Add a consumer; returning true claims the notification."""
+        self._additional_schedulers.append(scheduler)
+
+    def set_send_fn(self, send_fn: Optional[Callable[..., Awaitable[SendResult]]]) -> None:
+        """Inject a Graph-backed ``send`` implementation (see ``send``)."""
+        self._send_fn = send_fn
 
     def _source_allowlist_required_but_missing(self) -> bool:
         # host=None binds all interfaces (both families) — network-accessible.
@@ -141,7 +154,8 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
         app.router.add_get(self._health_path, self._handle_health)
         app.router.add_get(self._webhook_path, self._handle_validation)
         app.router.add_post(self._webhook_path, self._handle_notification)
-        # Plugin-registered native routes; wired before AppRunner.setup() freezes the router.
+        # Plugins bind lifecycle callbacks and may also add native aiohttp routes;
+        # wire them before AppRunner.setup() freezes the router.
         self._wire_plugin_handlers(app)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -159,6 +173,9 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[Dict[str, Any]] = None) -> SendResult:
+        if self._send_fn is not None:
+            return await self._send_fn(
+                chat_id=chat_id, content=content, reply_to=reply_to, metadata=metadata)
         logger.info("[msgraph_webhook] Response for %s: %s", chat_id, content[:200])
         return SendResult(success=True)
 
@@ -303,13 +320,21 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
         return f"Microsoft Graph change notification:\n\n```json\n{rendered}\n```"
 
     def _schedule_notification(self, notification: Dict[str, Any], event: MessageEvent) -> None:
-        scheduler = self._notification_scheduler
-        if scheduler is None:
-            coro = self.handle_message(event)
-        else:
-            coro = scheduler(notification, event)
-            if not asyncio.iscoroutine(coro):
+        async def _dispatch() -> None:
+            # Additional consumers may claim a notification by returning True.
+            # Claimed events do not also start a generic raw-webhook agent turn.
+            for additional in self._additional_schedulers:
+                result = additional(notification, event)
+                if asyncio.iscoroutine(result) and await result:
+                    return
+            scheduler = self._notification_scheduler
+            if scheduler is None:
+                await self.handle_message(event)
                 return
-        task = asyncio.create_task(coro)
+            result = scheduler(notification, event)
+            if asyncio.iscoroutine(result):
+                await result
+
+        task = asyncio.create_task(_dispatch())
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
