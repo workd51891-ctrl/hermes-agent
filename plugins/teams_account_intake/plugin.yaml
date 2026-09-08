@@ -1,0 +1,9 @@
+name: teams_account_intake
+version: 0.1.0
+description: "Parallel Teams account intake via Graph change notifications: receives aiagent DMs and channel @mentions, fetches full messages, filters self/echo, feeds them into Hermes sessions, and replies as aiagent via Graph delegated auth."
+author: Kirin
+kind: general
+platforms:
+  - linux
+  - macos
+  - windows
